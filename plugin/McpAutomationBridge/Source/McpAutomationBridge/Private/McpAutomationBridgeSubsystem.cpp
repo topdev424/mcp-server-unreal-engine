@@ -3,6 +3,7 @@
 #include "McpBridgeWebSocket.h"
 #include "IPythonScriptPlugin.h"
 #include "McpAutomationBridgeSettings.h"
+#include "HAL/PlatformTime.h"
 #include "Modules/ModuleManager.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -302,6 +303,9 @@ void UMcpAutomationBridgeSubsystem::Initialize(FSubsystemCollectionBase& Collect
     AutoReconnectDelaySeconds = FMath::Max(Settings->AutoReconnectDelay, 0.0f);
     bReconnectEnabled = AutoReconnectDelaySeconds > 0.0f;
     TimeUntilReconnect = 0.0f;
+    ResetHeartbeatTracking();
+    ServerName.Reset();
+    ServerVersion.Reset();
     StartBridge();
 }
 
@@ -346,6 +350,17 @@ bool UMcpAutomationBridgeSubsystem::Tick(const float DeltaTime)
         BridgeState = EMcpAutomationBridgeState::Disconnected;
     }
 
+    if (BridgeState == EMcpAutomationBridgeState::Connected && bHeartbeatTrackingEnabled)
+    {
+        const double NowSeconds = FPlatformTime::Seconds();
+        if (HeartbeatTimeoutSeconds > 0.0f && LastHeartbeatTimestamp > 0.0 && (NowSeconds - LastHeartbeatTimestamp) > static_cast<double>(HeartbeatTimeoutSeconds))
+        {
+            const float ElapsedSeconds = static_cast<float>(NowSeconds - LastHeartbeatTimestamp);
+            UE_LOG(LogMcpAutomationBridgeSubsystem, Warning, TEXT("Automation bridge heartbeat timed out after %.1f seconds; forcing reconnect."), ElapsedSeconds);
+            ForceReconnect(TEXT("Heartbeat timeout."), 0.1f);
+        }
+    }
+
     return true;
 }
 
@@ -355,6 +370,8 @@ void UMcpAutomationBridgeSubsystem::AttemptConnection()
     {
         return;
     }
+
+    ResetHeartbeatTracking();
 
     if (EndpointUrl.IsEmpty())
     {
@@ -406,6 +423,9 @@ void UMcpAutomationBridgeSubsystem::HandleConnected()
 {
     BridgeState = EMcpAutomationBridgeState::Connected;
     UE_LOG(LogMcpAutomationBridgeSubsystem, Log, TEXT("MCP automation bridge connected."));
+    ActiveSessionId.Reset();
+    RecordHeartbeat();
+    bHeartbeatTrackingEnabled = false;
 
     FString HelloPayload;
     {
@@ -443,6 +463,7 @@ void UMcpAutomationBridgeSubsystem::HandleConnectionError(const FString& Error)
     }
     BridgeState = EMcpAutomationBridgeState::Disconnected;
     TimeUntilReconnect = AutoReconnectDelaySeconds;
+    ResetHeartbeatTracking();
     if (ActiveSocket.IsValid())
     {
         ActiveSocket->OnConnected().RemoveAll(this);
@@ -458,6 +479,7 @@ void UMcpAutomationBridgeSubsystem::HandleClosed(const int32 StatusCode, const F
     UE_LOG(LogMcpAutomationBridgeSubsystem, Warning, TEXT("Automation bridge closed (code %d, clean=%s): %s"), StatusCode, bWasClean ? TEXT("true") : TEXT("false"), *Reason);
     BridgeState = EMcpAutomationBridgeState::Disconnected;
     TimeUntilReconnect = AutoReconnectDelaySeconds;
+    ResetHeartbeatTracking();
     if (ActiveSocket.IsValid())
     {
         ActiveSocket->OnConnected().RemoveAll(this);
@@ -515,15 +537,81 @@ void UMcpAutomationBridgeSubsystem::HandleMessage(const FString& Message)
 
         if (Parsed.Type.Equals(TEXT("bridge_ack")))
         {
-            FString ServerVersion;
-            JsonObject->TryGetStringField(TEXT("serverVersion"), ServerVersion);
-            UE_LOG(LogMcpAutomationBridgeSubsystem, Log, TEXT("Automation bridge handshake acknowledged (server version: %s)"), ServerVersion.IsEmpty() ? TEXT("unknown") : *ServerVersion);
+            FString ReportedVersion;
+            if (JsonObject->TryGetStringField(TEXT("serverVersion"), ReportedVersion) && !ReportedVersion.IsEmpty())
+            {
+                ServerVersion = ReportedVersion;
+            }
+
+            FString ReportedName;
+            if (JsonObject->TryGetStringField(TEXT("serverName"), ReportedName) && !ReportedName.IsEmpty())
+            {
+                ServerName = ReportedName;
+            }
+
+            FString ReportedSessionId;
+            if (JsonObject->TryGetStringField(TEXT("sessionId"), ReportedSessionId) && !ReportedSessionId.IsEmpty())
+            {
+                ActiveSessionId = ReportedSessionId;
+            }
+
+            double HeartbeatIntervalMs = 0.0;
+            if (JsonObject->TryGetNumberField(TEXT("heartbeatIntervalMs"), HeartbeatIntervalMs) && HeartbeatIntervalMs > 0.0)
+            {
+                HeartbeatTimeoutSeconds = FMath::Max(5.0f, static_cast<float>((HeartbeatIntervalMs / 1000.0) * 3.0));
+                bHeartbeatTrackingEnabled = true;
+            }
+            else
+            {
+                HeartbeatTimeoutSeconds = 0.0f;
+                bHeartbeatTrackingEnabled = false;
+            }
+
+            RecordHeartbeat();
+
+            UE_LOG(LogMcpAutomationBridgeSubsystem, Log, TEXT("Automation bridge handshake acknowledged (server=%s, version=%s, session=%s, heartbeat=%.0f ms)"),
+                ServerName.IsEmpty() ? TEXT("unknown") : *ServerName,
+                ServerVersion.IsEmpty() ? TEXT("unknown") : *ServerVersion,
+                ActiveSessionId.IsEmpty() ? TEXT("n/a") : *ActiveSessionId,
+                HeartbeatTimeoutSeconds > 0.0f ? HeartbeatTimeoutSeconds * (1000.0f / 3.0f) : 0.0f);
         }
         else if (Parsed.Type.Equals(TEXT("bridge_error")))
         {
             FString ErrorCode;
             JsonObject->TryGetStringField(TEXT("error"), ErrorCode);
             UE_LOG(LogMcpAutomationBridgeSubsystem, Error, TEXT("Automation bridge reported error: %s"), ErrorCode.IsEmpty() ? TEXT("UNKNOWN_ERROR") : *ErrorCode);
+        }
+        else if (Parsed.Type.Equals(TEXT("bridge_heartbeat")))
+        {
+            RecordHeartbeat();
+        }
+        else if (Parsed.Type.Equals(TEXT("bridge_ping")))
+        {
+            RecordHeartbeat();
+            TSharedPtr<FJsonObject> Pong = MakeShared<FJsonObject>();
+            Pong->SetStringField(TEXT("type"), TEXT("bridge_pong"));
+            FString Nonce;
+            if (JsonObject->TryGetStringField(TEXT("nonce"), Nonce) && !Nonce.IsEmpty())
+            {
+                Pong->SetStringField(TEXT("nonce"), Nonce);
+            }
+            SendControlMessage(Pong);
+        }
+        else if (Parsed.Type.Equals(TEXT("bridge_pong")))
+        {
+            RecordHeartbeat();
+        }
+        else if (Parsed.Type.Equals(TEXT("bridge_shutdown")))
+        {
+            FString ShutdownReason;
+            JsonObject->TryGetStringField(TEXT("reason"), ShutdownReason);
+            UE_LOG(LogMcpAutomationBridgeSubsystem, Warning, TEXT("Automation bridge server requested shutdown: %s"), ShutdownReason.IsEmpty() ? TEXT("unspecified") : *ShutdownReason);
+            ForceReconnect(TEXT("Server requested shutdown."));
+        }
+        else if (Parsed.Type.Equals(TEXT("bridge_goodbye")))
+        {
+            UE_LOG(LogMcpAutomationBridgeSubsystem, Warning, TEXT("Automation bridge server sent goodbye; scheduling reconnect."));
+            ForceReconnect(TEXT("Server sent goodbye."));
         }
     }
 

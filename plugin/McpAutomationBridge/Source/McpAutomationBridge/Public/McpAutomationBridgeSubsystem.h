@@ -76,4 +76,16 @@ private:
     FString CapabilityToken;
     FString EndpointUrl;
     bool bReconnectEnabled = true;
+
+    FString ServerName;
+    FString ServerVersion;
+    FString ActiveSessionId;
+    float HeartbeatTimeoutSeconds = 0.0f;
+    double LastHeartbeatTimestamp = 0.0;
+    bool bHeartbeatTrackingEnabled = false;
+
+    void RecordHeartbeat();
+    void ResetHeartbeatTracking();
+    void ForceReconnect(const FString& Reason, float ReconnectDelayOverride = -1.0f);
+    void SendControlMessage(const TSharedPtr<FJsonObject>& Message);
 };

@@ -46,6 +46,6 @@ version-resolver:
       - 'bug'
   default: patch
 template: |
-  ## What's Changed
+  ## Changes in this Release
 
   $CHANGES

@@ -83,9 +83,9 @@ describe('AutomationBridge Host Validation', () => {
             expect(bridge.getStatus().host).toBe('10.0.0.1');
         });
 
-        it('should reject invalid IP format even with allowNonLoopback', () => {
+        it('should reject invalid hostname format even with allowNonLoopback', () => {
             const bridge = new AutomationBridge({ 
-                host: 'not-an-ip', 
+                host: '-invalid-hostname', 
                 port: 8091, 
                 allowNonLoopback: true 
             });
